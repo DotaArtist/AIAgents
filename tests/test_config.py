@@ -1,9 +1,11 @@
+import os
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
-from aiagents.config import ConfigError, forward_cli_env, load_settings
+from aiagents.config import ConfigError, forward_cli_env, load_env_file, load_settings
 
 
 def make_env(tmp_path: Path, **extra: str) -> dict[str, str]:
@@ -149,3 +151,20 @@ def test_defaults(tmp_path):
     assert (settings.max_turns, settings.max_budget_usd, settings.max_concurrency) == (30, 5.0, 4)
     assert settings.stream is True and settings.langfuse_verify is True
     assert replace(settings).cli_env == settings.cli_env
+
+
+def test_load_env_file_never_overrides_and_sets_the_export_timeout(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("AIAGENTS_MODEL=opus\nAIAGENTS_PROFILE=readonly\n", encoding="utf-8")
+
+    with mock.patch.dict(os.environ, {"AIAGENTS_PROFILE": "coding"}, clear=False):
+        os.environ.pop("LANGFUSE_TIMEOUT", None)
+
+        assert load_env_file(env_file) == env_file
+        assert os.environ["AIAGENTS_MODEL"] == "opus"  # loaded from the file
+        assert os.environ["AIAGENTS_PROFILE"] == "coding"  # already set, kept
+        assert os.environ["LANGFUSE_TIMEOUT"] == "30"  # defaulted for cross-border use
+
+        os.environ["LANGFUSE_TIMEOUT"] = "60"
+        assert load_env_file(tmp_path / "missing.env") is None
+        assert os.environ["LANGFUSE_TIMEOUT"] == "60"  # an explicit value wins

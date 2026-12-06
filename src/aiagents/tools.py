@@ -33,11 +33,6 @@ async def get_current_time(args: CurrentTimeInput) -> dict[str, Any]:
 SDK_TOOLS: tuple[SdkMcpTool, ...] = (get_current_time,)
 
 
-def sdk_tool_names() -> list[str]:
-    """Permission names of our tools, as the CLI sees them."""
-    return [f"mcp__{MCP_SERVER_NAME}__{entry.name}" for entry in SDK_TOOLS]
-
-
 def build_mcp_servers() -> dict[str, McpSdkServerConfig]:
     return {
         MCP_SERVER_NAME: create_sdk_mcp_server(

@@ -3,13 +3,17 @@
 The OpenInference instrumentor wraps ``claude_agent_sdk.query`` and friends,
 so its spans land under whichever span is current when ``query()`` runs. Each
 turn therefore opens exactly one root observation here.
+
+Nothing in this module performs I/O inside a turn: credentials and the project
+id are resolved once at startup, and a failure to record never surfaces to the
+agent.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -28,6 +32,12 @@ _USAGE_KEYS = {
 }
 
 _instrumented = False
+
+
+def _default_client() -> Any:
+    from langfuse import get_client
+
+    return get_client()
 
 
 def _install_instrumentor() -> None:
@@ -68,12 +78,12 @@ class _NoopTurn:
 
 
 class _Turn:
-    def __init__(self, client: Any, span: Any, root: otel_trace.Span):
-        self._client = client
+    def __init__(self, span: Any, root: otel_trace.Span, url_for: Callable[[str], str | None]):
         self._span = span
         self._root = root
         context = root.get_span_context()
         self.trace_id: str | None = format(context.trace_id, "032x") if context.is_valid else None
+        self._url_for = url_for
         self.trace_url: str | None = None
 
     def finish(self, result_event: Mapping[str, Any], *, model: str | None) -> None:
@@ -96,8 +106,8 @@ class _Turn:
             )
         self._span.update(**updates)
 
-        # The OpenInference child span may be current by now, so write trace-level
-        # attributes through the reference captured when the root was opened.
+        # The OpenInference child span is current by now, so trace-level
+        # attributes go through the reference captured when the root was opened.
         session_id = result_event.get("session_id")
         if session_id:
             self._root.set_attribute("langfuse.session.id", str(session_id))
@@ -107,10 +117,8 @@ class _Turn:
         if details:
             self._root.set_attribute("langfuse.observation.usage_details", json.dumps(details))
         if isinstance(cost, (int, float)) and not isinstance(cost, bool):
-            self._root.set_attribute(
-                "langfuse.observation.cost_details", json.dumps({"USD": cost})
-            )
-        self.trace_url = self._client.get_trace_url()
+            self._root.set_attribute("langfuse.observation.cost_details", json.dumps({"USD": cost}))
+        self.trace_url = self._url_for(self.trace_id or "")
 
     def error(self, exc: BaseException) -> None:
         self._span.update(level="ERROR", status_message=str(exc)[:1000])
@@ -119,16 +127,19 @@ class _Turn:
 class Tracing:
     """Connects to Langfuse lazily, and stays inert when no keys are configured."""
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, client_factory: Callable[[], Any] | None = None):
         self._settings = settings
+        self._client_factory = client_factory or _default_client
         self._client: Any = None
         self._status: TracingStatus | None = None
+        self._project_id: str | None = None
 
     @property
     def enabled(self) -> bool:
         return self._status is not None and self._status.enabled
 
     def init(self) -> TracingStatus:
+        """Verify the credentials once and cache what trace links need."""
         if self._status is not None:
             return self._status
         settings = self._settings
@@ -136,18 +147,32 @@ class Tracing:
             self._status = TracingStatus(False, "未配置 LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY")
             return self._status
 
-        from langfuse import get_client
+        client = self._client_factory()
+        if settings.langfuse_verify:
+            try:
+                projects = client.api.projects.get()
+            except Exception as exc:
+                client.shutdown()
+                self._status = TracingStatus(
+                    False, f"Langfuse 鉴权失败（{type(exc).__name__}），请检查 key 与 LANGFUSE_BASE_URL"
+                )
+                return self._status
+            data = getattr(projects, "data", None) or []
+            self._project_id = data[0].id if data else None
 
-        client = get_client()
-        if settings.langfuse_verify and not client.auth_check():
-            client.shutdown()
-            self._status = TracingStatus(False, "Langfuse 鉴权失败，请检查 key 与 LANGFUSE_BASE_URL")
-            return self._status
-
+        # After the client: Langfuse registers the global tracer provider on
+        # first use, and the instrumentor binds to whatever is global.
         _install_instrumentor()
         self._client = client
         self._status = TracingStatus(True, "")
         return self._status
+
+    def trace_url(self, trace_id: str | None) -> str | None:
+        """Same shape as the Langfuse SDK's ``get_trace_url``, without its HTTP lookup."""
+        if not trace_id or not self._project_id:
+            return None
+        base = self._settings.langfuse_base_url.rstrip("/")
+        return f"{base}/project/{self._project_id}/traces/{trace_id}"
 
     @contextmanager
     def turn(
@@ -162,16 +187,19 @@ class Tracing:
             yield _NoopTurn()
             return
 
-        client = self._client
+        # Module-level in the Langfuse SDK: it rides on OTel context, so the
+        # OpenInference spans started by query() inherit these attributes too.
+        from langfuse import propagate_attributes
+
         with (
-            client.propagate_attributes(
+            propagate_attributes(
                 user_id=user_id, session_id=session_id, tags=list(tags or [])
             ),
-            client.start_as_current_observation(
+            self._client.start_as_current_observation(
                 name=TURN_OBSERVATION_NAME, as_type="agent", input=prompt
             ) as span,
         ):
-            yield _Turn(client, span, otel_trace.get_current_span())
+            yield _Turn(span, otel_trace.get_current_span(), self.trace_url)
 
     def flush(self) -> None:
         if self._client is not None:

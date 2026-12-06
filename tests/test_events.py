@@ -1,10 +1,13 @@
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 from claude_agent_sdk import (
     AssistantMessage,
     CLINotFoundError,
+    PermissionResultAllow,
+    PermissionResultDeny,
+    ResultError,
     ResultMessage,
     StreamEvent,
     SystemMessage,
@@ -16,10 +19,10 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
-import aiagents.agent as agent_module
+import claude_agent_sdk
 from aiagents.agent import AgentError, AgentRunner, RunResult, describe_error, to_events
 from aiagents.config import load_settings
-from aiagents.permissions import READ_ONLY_TOOLS, AlwaysDeny
+from aiagents.permissions import AlwaysDeny
 
 RESULT = ResultMessage(
     subtype="success",
@@ -101,6 +104,18 @@ def test_system_message_keeps_only_key_fields():
     ]
 
 
+def test_system_message_unwraps_the_raw_frame_the_sdk_nests():
+    raw = {
+        "type": "system",
+        "subtype": "init",
+        "session_id": "s",
+        "data": {"model": "m", "permissionMode": "default", "tools": []},
+    }
+    assert to_events(SystemMessage(subtype="init", data=raw)) == [
+        {"type": "system", "subtype": "init", "data": {"model": "m", "permissionMode": "default"}}
+    ]
+
+
 def test_unknown_message_is_wrapped_not_dropped():
     @dataclass
     class TaskStarted:
@@ -130,15 +145,19 @@ def test_build_options_is_isolated_and_wires_our_tools(tmp_path):
     assert options.env == {"ANTHROPIC_API_KEY": "sk-ant"}
     assert options.resume == "sess" and options.permission_mode == "default"
     assert options.max_turns == 30 and options.max_budget_usd == 5.0
-    assert "mcp__aiagents__get_current_time" in options.allowed_tools
-    assert options.disallowed_tools == []
+    # Everything is approved in one place: the callback, never allowed_tools.
+    assert options.allowed_tools == [] and options.disallowed_tools == []
     assert "aiagents" in options.mcp_servers
 
 
-def test_readonly_profile_removes_write_tools(tmp_path):
+async def test_readonly_profile_removes_write_tools_but_keeps_the_web(tmp_path):
     options = make_runner(tmp_path, AIAGENTS_PROFILE="readonly").build_options()
-    assert set(READ_ONLY_TOOLS) <= set(options.allowed_tools)
+
     assert set(options.disallowed_tools) == {"Bash", "Edit", "NotebookEdit", "Write"}
+    context = ToolPermissionContext(suggestions=[])
+    assert isinstance(await options.can_use_tool("WebFetch", {"url": "x"}, context), PermissionResultAllow)
+    assert isinstance(await options.can_use_tool("Bash", {"command": "ls"}, context), PermissionResultDeny)
+    assert isinstance(await options.can_use_tool("mcp__aiagents__get_current_time", {}, context), PermissionResultAllow)
 
 
 def test_system_prompt_file_is_appended_to_the_preset(tmp_path):
@@ -168,7 +187,7 @@ def fake_query_factory():
 
 
 async def test_stream_merges_permission_events_and_ends_with_result(tmp_path, monkeypatch):
-    monkeypatch.setattr(agent_module, "query", fake_query_factory())
+    monkeypatch.setattr(claude_agent_sdk, "query",fake_query_factory())
 
     events = [event async for event in make_runner(tmp_path).stream("hello", resume="sess", user_id="u1")]
 
@@ -183,7 +202,7 @@ async def test_stream_merges_permission_events_and_ends_with_result(tmp_path, mo
 
 
 async def test_run_returns_the_result(tmp_path, monkeypatch):
-    monkeypatch.setattr(agent_module, "query", fake_query_factory())
+    monkeypatch.setattr(claude_agent_sdk, "query",fake_query_factory())
     result = await make_runner(tmp_path).run("hello")
     assert result == RunResult.from_result_event(to_events(RESULT)[0])
 
@@ -193,7 +212,7 @@ async def test_stream_surfaces_query_failures(tmp_path, monkeypatch):
         raise CLINotFoundError("nope")
         yield  # pragma: no cover
 
-    monkeypatch.setattr(agent_module, "query", boom)
+    monkeypatch.setattr(claude_agent_sdk, "query",boom)
 
     events = [event async for event in make_runner(tmp_path).stream("hello")]
 
@@ -212,7 +231,43 @@ async def test_run_fails_when_no_result_arrives(tmp_path, monkeypatch):
     async def silent(*, prompt, options=None, transport=None):
         yield AssistantMessage(content=[TextBlock(text="partial")], model="m")
 
-    monkeypatch.setattr(agent_module, "query", silent)
+    monkeypatch.setattr(claude_agent_sdk, "query", silent)
 
     with pytest.raises(AgentError):
         await make_runner(tmp_path).run("hello")
+
+
+async def test_failed_result_is_returned_without_the_repeated_error(tmp_path, monkeypatch):
+    # What the SDK really does without credentials: yields a result whose
+    # subtype says "success" but is_error is set, then raises ResultError.
+    failed = replace(RESULT, is_error=True, result="Not logged in · Please run /login")
+
+    async def failing(*, prompt, options=None, transport=None):
+        yield failed
+        raise ResultError(
+            "Claude Code returned an error result: Not logged in · Please run /login (exit code: 1)"
+        )
+
+    monkeypatch.setattr(claude_agent_sdk, "query", failing)
+
+    result = await make_runner(tmp_path).run("hello")
+    assert result.is_error and result.text == "Not logged in · Please run /login"
+    assert result.session_id == "sess-1"
+
+
+async def test_error_after_a_successful_result_is_raised(tmp_path, monkeypatch):
+    async def flaky(*, prompt, options=None, transport=None):
+        yield RESULT
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(claude_agent_sdk, "query", flaky)
+
+    with pytest.raises(AgentError, match="cleanup failed"):
+        await make_runner(tmp_path).run("hello")
+
+
+def test_describe_error_points_at_missing_credentials():
+    message = describe_error(
+        ResultError("Claude Code returned an error result: Not logged in · Please run /login (exit code: 1)")
+    )
+    assert "Not logged in" in message and "ANTHROPIC_API_KEY" in message

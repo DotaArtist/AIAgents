@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
 
+import claude_agent_sdk
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
@@ -20,19 +23,38 @@ from claude_agent_sdk import (
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
-    query,
 )
 
 from .config import Settings
-from .permissions import READ_ONLY_TOOLS, AlwaysDeny, Approver, build_can_use_tool
-from .tools import build_mcp_servers, sdk_tool_names
+from .permissions import AlwaysDeny, Approver, build_can_use_tool
+from .tools import build_mcp_servers
 from .tracing import TURN_OBSERVATION_NAME, Tracing
 
 WRITE_TOOLS = ("Bash", "Edit", "NotebookEdit", "Write")
+WEB_TOOLS = ("WebFetch", "WebSearch")
 
 
 class AgentError(RuntimeError):
     """The turn ended without a result message."""
+
+
+logger = logging.getLogger(__name__)
+
+
+def _error_event(exc: BaseException) -> dict[str, Any]:
+    return {
+        "type": "error",
+        "message": describe_error(exc),
+        "error_type": type(exc).__name__,
+    }
+
+
+def _record(turn: Any, method: str, *args: Any, **kwargs: Any) -> None:
+    """Tracing is best effort: a reporting failure must never break the turn."""
+    try:
+        getattr(turn, method)(*args, **kwargs)
+    except Exception:
+        logger.warning("Langfuse 上报失败，已忽略", exc_info=True)
 
 
 def _block(block: Any) -> dict[str, Any]:
@@ -115,11 +137,18 @@ def to_events(message: Any) -> list[dict[str, Any]]:
 
     if isinstance(message, SystemMessage):
         data = message.data or {}
+        # The SDK nests the whole raw frame under ``data``, with the payload one
+        # level deeper; older shapes had the fields at the top level.
+        payload = data.get("data") if isinstance(data.get("data"), dict) else data
         return [
             {
                 "type": "system",
                 "subtype": message.subtype,
-                "data": {key: data[key] for key in ("model", "permissionMode", "cwd") if key in data},
+                "data": {
+                    key: payload[key]
+                    for key in ("model", "permissionMode", "cwd", "session_id")
+                    if key in payload
+                },
             }
         ]
 
@@ -132,13 +161,25 @@ def to_events(message: Any) -> list[dict[str, Any]]:
     ]
 
 
+LOGIN_HINT = "未检测到模型凭据：在 .env 里配置 ANTHROPIC_API_KEY，或 ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN"
+_CREDENTIAL_ERRORS = ("Not logged in", "invalid x-api-key", "authentication_failed")
+# The CLI labels its own error text with this instead of a real model.
+SYNTHETIC_MODEL = "<synthetic>"
+
+
+def credential_hint(text: str) -> str:
+    """A pointer to the credential variables when a message looks like an auth failure."""
+    return f"（{LOGIN_HINT}）" if any(marker in text for marker in _CREDENTIAL_ERRORS) else ""
+
+
 def describe_error(exc: BaseException) -> str:
+    text = str(exc)
     name = type(exc).__name__
     if name == "CLINotFoundError":
-        return f"找不到可执行的 Claude Code CLI: {exc}"
+        return f"找不到可执行的 Claude Code CLI: {text}"
     if name == "CLIConnectionError":
-        return f"无法连接 Claude Code CLI 子进程: {exc}"
-    return f"{name}: {exc}"
+        return f"无法连接 Claude Code CLI 子进程: {text}"
+    return f"{name}: {text}{credential_hint(text)}"
 
 
 @dataclass
@@ -154,6 +195,7 @@ class RunResult:
     total_cost_usd: float | None
     usage: dict[str, Any] | None
     permission_denials: list[Any] | None
+    trace_id: str | None = None
     trace_url: str | None = None
 
     @classmethod
@@ -168,6 +210,7 @@ class RunResult:
             total_cost_usd=event.get("total_cost_usd"),
             usage=event.get("usage"),
             permission_denials=event.get("permission_denials"),
+            trace_id=event.get("trace_id"),
             trace_url=event.get("trace_url"),
         )
 
@@ -181,10 +224,12 @@ class AgentRunner:
         *,
         approver: Approver | None = None,
         tracing: Tracing | None = None,
+        transport: claude_agent_sdk.Transport | None = None,
     ):
         self.settings = settings
         self.approver: Approver = approver or AlwaysDeny()
         self.tracing = tracing or Tracing(settings)
+        self.transport = transport
 
     def build_options(
         self,
@@ -196,13 +241,11 @@ class AgentRunner:
         on_decision: Callable[[dict[str, Any]], None] | None = None,
     ) -> ClaudeAgentOptions:
         settings = self.settings
-        mcp_tools = sdk_tool_names()
+        trusted = set(settings.trusted_tools)
+        disallowed: list[str] = []
         if settings.profile == "readonly":
-            allowed = sorted(READ_ONLY_TOOLS) + mcp_tools
+            trusted.update(WEB_TOOLS)
             disallowed = list(WRITE_TOOLS)
-        else:
-            allowed = mcp_tools
-            disallowed = []
 
         system_prompt = None
         if settings.system_prompt_append:
@@ -217,7 +260,8 @@ class AgentRunner:
             env=dict(settings.cli_env),
             model=settings.model,
             permission_mode=permission_mode or settings.permission_mode,
-            allowed_tools=allowed,
+            # No allowed_tools on purpose: an entry there is approved before the
+            # callback runs, so every approval would have two places to live.
             disallowed_tools=disallowed,
             setting_sources=[],
             max_turns=settings.max_turns,
@@ -227,7 +271,7 @@ class AgentRunner:
             mcp_servers=build_mcp_servers(),
             can_use_tool=build_can_use_tool(
                 approver or self.approver,
-                trusted=settings.trusted_tools,
+                trusted=frozenset(trusted),
                 on_decision=on_decision,
             ),
             resume=resume,
@@ -254,8 +298,13 @@ class AgentRunner:
             on_decision=queue.put_nowait,
         )
 
+        call: dict[str, Any] = {"prompt": prompt, "options": options}
+        if self.transport is not None:
+            call["transport"] = self.transport
+
         async def pump() -> None:
             model: str | None = None
+            stream = claude_agent_sdk.query(**call)
             try:
                 # The span is opened inside this task so the OpenInference spans
                 # created by query() nest under it, whatever the consumer does.
@@ -263,25 +312,37 @@ class AgentRunner:
                     prompt=prompt, session_id=resume, user_id=user_id, tags=tags
                 ) as turn:
                     try:
-                        async for message in query(prompt=prompt, options=options):
+                        # Looked up on the package at call time: the OpenInference
+                        # instrumentor installs itself by rebinding this attribute.
+                        async for message in stream:
                             for event in to_events(message):
-                                if event["type"] == "assistant":
+                                if event["type"] == "system" and event["subtype"] == "init":
+                                    model = event["data"].get("model") or model
+                                elif event["type"] == "assistant" and event.get("model") != SYNTHETIC_MODEL:
                                     model = event.get("model") or model
                                 elif event["type"] == "result":
-                                    turn.finish(event, model=model)
-                                    event = {**event, "trace_url": turn.trace_url}
+                                    _record(turn, "finish", event, model=model)
+                                    event = {
+                                        **event,
+                                        "trace_id": turn.trace_id,
+                                        "trace_url": turn.trace_url,
+                                    }
                                 queue.put_nowait(event)
                     except Exception as exc:
-                        turn.error(exc)
-                        queue.put_nowait(
-                            {
-                                "type": "error",
-                                "message": describe_error(exc),
-                                "error_type": type(exc).__name__,
-                            }
-                        )
+                        _record(turn, "error", exc)
+                        queue.put_nowait(_error_event(exc))
+            except Exception as exc:
+                # Tracing itself failed to open or close the span.
+                queue.put_nowait(_error_event(exc))
             finally:
-                queue.put_nowait(None)
+                try:
+                    # Close the generator in the task that iterated it: the
+                    # OpenInference wrapper attaches OTel context and can only
+                    # detach it from the same context.
+                    with contextlib.suppress(Exception):
+                        await stream.aclose()
+                finally:
+                    queue.put_nowait(None)
 
         task = asyncio.create_task(pump())
         try:
@@ -293,12 +354,17 @@ class AgentRunner:
             await asyncio.gather(task, return_exceptions=True)
 
     async def run(self, prompt: str, **kwargs: Any) -> RunResult:
-        """Await one turn and return its result, discarding intermediate events."""
+        """Await one turn and return its result, discarding intermediate events.
+
+        A failed turn still returns, with ``is_error`` set and ``text`` saying
+        why. The SDK restates such a result as a ``ResultError`` right after
+        yielding it; that repeat is dropped instead of hiding the details.
+        """
         outcome: dict[str, Any] | None = None
         async for event in self.stream(prompt, **kwargs):
             if event["type"] == "result":
                 outcome = event
-            elif event["type"] == "error":
+            elif event["type"] == "error" and not (outcome and outcome.get("is_error")):
                 raise AgentError(str(event.get("message")))
         if outcome is None:
             raise AgentError("Agent 没有返回结果")
@@ -310,6 +376,7 @@ __all__ = [
     "AgentError",
     "AgentRunner",
     "RunResult",
+    "credential_hint",
     "describe_error",
     "to_events",
 ]

@@ -6,19 +6,21 @@ import argparse
 import asyncio
 import importlib.util
 import json
+import logging
 import os
 import subprocess
 import sys
 import time
 import uuid
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import claude_agent_sdk
 
 from . import __version__
-from .agent import AgentRunner
+from .agent import AgentRunner, credential_hint
 from .config import (
     CREDENTIAL_KEYS,
     PERMISSION_MODES,
@@ -145,32 +147,58 @@ def _doctor(settings: Settings, *, as_json: bool) -> int:
 
 TRACE_CHECK_PROMPT = "aiagents trace-check（合成数据，不调用模型）"
 TRACE_CHECK_EXPECTED_USAGE = {"input": 12, "output": 7, "cacheRead": 3}
+# Field groups of the v2 observations API; unrequested groups come back absent.
+OBSERVATION_FIELDS = "core,basic,usage,io,trace_context,model,metadata"
 
 
-def _fetch_trace(
-    settings: Settings, trace_id: str, *, attempts: int = 15, delay: float = 1.0
-) -> dict[str, Any] | None:
-    """Poll the Langfuse API until the freshly exported trace is queryable."""
+def _fetch_observations(
+    settings: Settings,
+    trace_id: str,
+    *,
+    started_at: datetime,
+    attempts: int = 20,
+    delay: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Poll the v2 observations API until the freshly exported trace is queryable.
+
+    Langfuse Cloud removed ``GET /api/public/traces/{id}`` on 2026-11-16: traces
+    are read back as observation rows grouped by ``traceId``, and a query is
+    expected to carry a start-time window.
+    """
     import httpx
 
-    url = f"{settings.langfuse_base_url.rstrip('/')}/api/public/traces/{trace_id}"
-    for _ in range(attempts):
+    url = f"{settings.langfuse_base_url.rstrip('/')}/api/public/v2/observations"
+    params = {
+        "traceId": trace_id,
+        "fromStartTime": (started_at - timedelta(minutes=5)).isoformat(),
+        "toStartTime": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+        "fields": OBSERVATION_FIELDS,
+        "limit": 100,
+    }
+    for attempt in range(attempts):
         try:
             response = httpx.get(
                 url,
+                params=params,
                 auth=(settings.langfuse_public_key, settings.langfuse_secret_key),
                 timeout=20,
             )
         except httpx.HTTPError as exc:
-            _warn(f"查询 trace 失败: {exc}")
-            return None
+            _warn(f"查询 observation 失败: {exc}")
+            return []
         if response.status_code == 200:
-            return response.json()
-        if response.status_code != 404:
-            _warn(f"查询 trace 返回 {response.status_code}: {response.text[:200]}")
-            return None
-        time.sleep(delay)
-    return None
+            if rows := response.json().get("data") or []:
+                return rows
+            if attempt < attempts - 1:
+                time.sleep(delay)
+                continue
+            return []
+        if response.status_code in (403, 404, 410):
+            _warn("当前 Langfuse 不支持 /api/public/v2/observations，trace-check 需要 Langfuse v4")
+        else:
+            _warn(f"查询 observation 返回 {response.status_code}: {response.text[:200]}")
+        return []
+    return []
 
 
 def _usage_ok(actual: Any, expected: dict[str, int]) -> bool:
@@ -182,20 +210,27 @@ def _short(value: Any, limit: int = 160) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def evaluate_trace(trace: dict[str, Any], *, session_id: str) -> list[tuple[str, Any, Any, bool]]:
-    """Compare what Langfuse stored against what the synthetic turn asked for."""
-    observations = trace.get("observations") or []
-    root = next((entry for entry in observations if not entry.get("parentObservationId")), {})
+def evaluate_trace(
+    rows: list[dict[str, Any]], *, session_id: str, prompt: str
+) -> list[tuple[str, Any, Any, bool]]:
+    """Compare what Langfuse stored against what the synthetic turn asked for.
+
+    ``rows`` are v2 observation rows of one trace: the root is the row without
+    a parent, and trace-level attributes (name, tags) ride on it.
+    """
+    root = next((row for row in rows if row.get("parentObservationId") is None), {})
     metadata = root.get("metadata") if isinstance(root.get("metadata"), dict) else {}
     cost = root.get("costDetails") if isinstance(root.get("costDetails"), dict) else {}
-    tags = set(trace.get("tags") or [])
+    tags = set(root.get("tags") or [])
     return [
-        ("trace 名称", "aiagents.turn", trace.get("name"), trace.get("name") == "aiagents.turn"),
-        ("会话 id", session_id, trace.get("sessionId"), trace.get("sessionId") == session_id),
-        ("用户 id", "trace-check", trace.get("userId"), trace.get("userId") == "trace-check"),
+        ("trace 名称", "aiagents.turn", root.get("traceName"), root.get("traceName") == "aiagents.turn"),
+        ("会话 id", session_id, root.get("sessionId"), root.get("sessionId") == session_id),
+        ("用户 id", "trace-check", root.get("userId"), root.get("userId") == "trace-check"),
         ("标签", "aiagents, selftest", ", ".join(sorted(tags)), tags == {"aiagents", "selftest"}),
-        ("根 span 类型", "agent", root.get("type"), root.get("type") == "agent"),
+        ("根 span 类型", "AGENT", root.get("type"), root.get("type") == "AGENT"),
         ("模型", "trace-check", root.get("model"), root.get("model") == "trace-check"),
+        ("输入", prompt, root.get("input"), root.get("input") == prompt),
+        ("输出", "trace-check", root.get("output"), root.get("output") == "trace-check"),
         (
             "token 用量",
             TRACE_CHECK_EXPECTED_USAGE,
@@ -203,9 +238,19 @@ def evaluate_trace(trace: dict[str, Any], *, session_id: str) -> list[tuple[str,
             _usage_ok(root.get("usageDetails"), TRACE_CHECK_EXPECTED_USAGE),
         ),
         ("费用", {"USD": 0.0}, root.get("costDetails"), cost.get("USD") == 0.0),
-        ("输出", "trace-check", root.get("output"), root.get("output") == "trace-check"),
         ("元数据 num_turns", 1, metadata.get("num_turns"), metadata.get("num_turns") == 1),
     ]
+
+
+class _ExportSpy(logging.Handler):
+    """Collects the errors the OTLP exporter logs: ``flush()`` itself never raises."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
 
 
 def _trace_check(settings: Settings) -> int:
@@ -216,6 +261,7 @@ def _trace_check(settings: Settings) -> int:
         _warn(f"Langfuse 未启用: {status.reason}")
         return 1
 
+    started_at = datetime.now(timezone.utc)
     session_id = f"trace-check-{uuid.uuid4().hex[:8]}"
     result_event = {
         "type": "result",
@@ -237,8 +283,15 @@ def _trace_check(settings: Settings) -> int:
     ) as turn:
         turn.finish(result_event, model="trace-check")
         trace_id, trace_url = turn.trace_id, turn.trace_url
-    tracing.flush()
-    tracing.shutdown()
+
+    spy = _ExportSpy()
+    exporter_logger = logging.getLogger("opentelemetry.exporter.otlp")
+    exporter_logger.addHandler(spy)
+    try:
+        tracing.flush()
+        tracing.shutdown()
+    finally:
+        exporter_logger.removeHandler(spy)
 
     if not trace_id:
         _warn("没有产生 trace id")
@@ -247,13 +300,20 @@ def _trace_check(settings: Settings) -> int:
     if trace_url:
         print(f"trace 链接: {trace_url}")
 
-    trace = _fetch_trace(settings, trace_id)
-    if trace is None:
-        _warn("已上报，但 Langfuse 暂时查不到这条 trace（摄取可能有延迟），请稍后打开链接确认")
+    if spy.messages:
+        _warn(f"上报失败，Langfuse 没有收到这条 trace: {spy.messages[0][:300]}")
+        _warn("通常是网络超时；可在 .env 里调大 LANGFUSE_TIMEOUT（秒）后重试")
+        return 1
+
+    rows = _fetch_observations(settings, trace_id, started_at=started_at)
+    if not rows:
+        _warn("Langfuse 没有查到这条 trace，可能是摄取延迟；请稍后打开上面的链接确认")
         return 1
 
     failed = 0
-    for name, expected, actual, ok in evaluate_trace(trace, session_id=session_id):
+    for name, expected, actual, ok in evaluate_trace(
+        rows, session_id=session_id, prompt=TRACE_CHECK_PROMPT
+    ):
         failed += not ok
         print(f"{MARKS['ok' if ok else 'fail']} {name}: 期望 {_short(expected)} · 实际 {_short(actual)}")
     return 1 if failed else 0
@@ -329,8 +389,13 @@ def _summary(event: dict[str, Any]) -> str:
         parts.append(f"trace {event['trace_url']}")
     text = "— " + " · ".join(parts)
     if event.get("is_error"):
-        reason = "; ".join(event.get("errors") or []) or str(event.get("subtype"))
-        text += f" · 失败: {reason}"
+        # The CLI reports failures as ``subtype: success``; the reason is the result text.
+        reason = (
+            "; ".join(event.get("errors") or [])
+            or (event.get("result") or "").strip()
+            or str(event.get("subtype"))
+        )
+        text += f" · 失败: {reason}{credential_hint(reason)}"
     return text
 
 
@@ -338,12 +403,22 @@ def _approver(args: argparse.Namespace) -> PromptApprover | AlwaysApprove:
     return AlwaysApprove() if args.yes else PromptApprover()
 
 
-async def _drive(runner: AgentRunner, printer: _Printer, prompt: str, **kwargs: Any) -> dict[str, Any] | None:
+async def _consume(
+    runner: AgentRunner, printer: _Printer, prompt: str, **kwargs: Any
+) -> dict[str, Any] | None:
+    """Print one turn and return its final event: ``result``, else ``error``."""
     final: dict[str, Any] | None = None
     async for event in runner.stream(prompt, **kwargs):
-        printer(event)
-        if event["type"] in ("result", "error"):
+        if event["type"] == "result":
             final = event
+            printer(event)
+        elif event["type"] == "error":
+            if final is None:
+                final = event
+                printer(event)
+            # Otherwise the SDK is restating a failed result as an exception.
+        else:
+            printer(event)
     return final
 
 
@@ -351,7 +426,7 @@ def _run(settings: Settings, tracing: Tracing, args: argparse.Namespace) -> int:
     runner = AgentRunner(settings, approver=_approver(args), tracing=tracing)
     printer = _Printer(streaming=settings.stream, quiet=args.json)
     final = asyncio.run(
-        _drive(runner, printer, args.prompt, resume=args.resume, user_id=args.user_id, tags=["cli"])
+        _consume(runner, printer, args.prompt, resume=args.resume, user_id=args.user_id, tags=["cli"])
     )
     if args.json and final is not None:
         print(json.dumps(final, ensure_ascii=False, default=str))
@@ -378,13 +453,16 @@ async def _chat_loop(runner: AgentRunner, *, resume: str | None, user_id: str | 
             session_id = None
             _warn("已新建会话")
             continue
-        printer = _Printer(streaming=runner.settings.stream, quiet=False)
-        async for event in runner.stream(
-            prompt, resume=session_id, user_id=user_id, tags=["cli", "chat"]
-        ):
-            printer(event)
-            if event["type"] == "result":
-                session_id = event.get("session_id") or session_id
+        final = await _consume(
+            runner,
+            _Printer(streaming=runner.settings.stream, quiet=False),
+            prompt,
+            resume=session_id,
+            user_id=user_id,
+            tags=["cli", "chat"],
+        )
+        if final is not None:
+            session_id = final.get("session_id") or session_id
         print()
 
 
@@ -444,6 +522,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.WARNING, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s"
+    )
     args = build_parser().parse_args(argv)
     try:
         load_env_file(args.env_file)

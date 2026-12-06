@@ -20,6 +20,9 @@ from claude_agent_sdk import PermissionMode
 from dotenv import load_dotenv
 
 DEFAULT_ENV_FILE = ".env"
+# Langfuse SDK default is 5 s for both API calls and span export, which drops
+# spans on a cross-border connection; anything the user set still wins.
+DEFAULT_LANGFUSE_TIMEOUT = "30"
 CLI_ENV_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_")
 CLI_ENV_EXTRA = ("API_TIMEOUT_MS",)
 # Runtime context from a parent Claude Code session; the CLI must set its own.
@@ -110,7 +113,12 @@ def forward_cli_env(env: Mapping[str, str]) -> dict[str, str]:
 
 
 def load_env_file(path: str | Path | None = None) -> Path | None:
-    """Load ``.env`` into the process environment, never overriding what is already set."""
+    """Load ``.env`` into the process environment, never overriding what is already set.
+
+    Also applies process-wide defaults the Langfuse SDK reads straight from the
+    environment, since it is configured before any settings object exists.
+    """
+    os.environ.setdefault("LANGFUSE_TIMEOUT", DEFAULT_LANGFUSE_TIMEOUT)
     path = Path(path or os.environ.get("AIAGENTS_ENV_FILE") or DEFAULT_ENV_FILE)
     if not path.is_file():
         return None

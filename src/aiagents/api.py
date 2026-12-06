@@ -47,7 +47,8 @@ class RunResponse(BaseModel):
     total_cost_usd: float | None
     usage: dict[str, Any] | None
     permission_denials: list[Any] | None
-    trace_url: str | None
+    trace_id: str | None = None
+    trace_url: str | None = None
 
 
 def sse(event: dict[str, Any]) -> str:
